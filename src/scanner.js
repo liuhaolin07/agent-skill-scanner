@@ -30,7 +30,7 @@ if (isNode) {
   const __dirname = dirname(fileURLToPath(import.meta.url));
   RULES = JSON.parse(readFileSync(join(__dirname, "..", "rules", "scanner-rules.json"), "utf8")).map(compile);
 } else {
-  const { RULES_DATA } = await import("../rules/rules.js");
+  const { RULES_DATA } = await import("./rules/rules.js");
   RULES = RULES_DATA.map(compile);
 }
 

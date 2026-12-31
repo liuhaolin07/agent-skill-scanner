@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { readFile, stat, readdir } from "node:fs/promises";
+import { readFile, stat, opendir } from "node:fs/promises";
 import { resolve, dirname, relative, sep } from "node:path";
 import process from "node:process";
-import { LEVELS, scanFiles, toSarif } from "./scanner.js";
+import { LEVELS, scanFiles, scannerMetadata, toSarif } from "./scanner.js";
 
 const ALLOWED = /(?:\.md|\.json|\.ya?ml)$/i;
 // Directories never worth scanning (vendored deps, VCS metadata, build output).
@@ -11,7 +11,7 @@ const SKIP_DIRS = new Set([
   "__pycache__", ".tox", ".nox", "dist", "build", ".next", ".nuxt",
   ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage",
 ]);
-const MAX_FILE_BYTES = 2_000_000; // per file
+const MAX_FILE_BYTES = scannerMetadata.maxFileBytes;
 const MAX_TOTAL_BYTES = 50_000_000; // per scan
 const MAX_FILES = 1_000; // per scan
 
@@ -34,40 +34,30 @@ function failOnLevel(args) {
   return null;
 }
 
-async function findFiles(inputPath) {
+async function* discoverFiles(directory) {
+  const entries = await opendir(directory);
+  for await (const entry of entries) {
+    const path = resolve(directory, entry.name);
+    if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) {
+      yield* discoverFiles(path);
+    } else if (entry.isFile() && ALLOWED.test(entry.name)) {
+      yield path;
+    }
+  }
+}
+
+async function findFiles(inputPath, checkLimits) {
   const absolute = resolve(inputPath);
   const info = await stat(absolute);
   if (info.isFile()) {
-    if (info.size > MAX_FILE_BYTES) {
-      throw new Error(`"${inputPath}" is ${info.size} bytes, exceeds the ${MAX_FILE_BYTES} byte limit`);
-    }
-    // root = parent directory so relative(root, path) yields a usable name
-    // (e.g. "SKILL.md" instead of an empty string) in multi-file scans.
-    return [{ path: absolute, root: dirname(absolute), bytes: info.size }];
+    checkLimits(inputPath, info.size);
+    return [{ path: absolute, root: dirname(absolute) }];
   }
   if (!info.isDirectory()) throw new Error("Input must be a file or directory.");
-  const entries = await readdir(absolute, { withFileTypes: true, recursive: true });
   const found = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !ALLOWED.test(entry.name)) continue;
-    const path = resolve(entry.parentPath, entry.name);
-    // Skip files under vendored/VCS/build directories.
-    const relParts = relative(absolute, path).split(/[\\/]/);
-    if (relParts.slice(0, -1).some((part) => SKIP_DIRS.has(part))) continue;
-    const size = (await stat(path)).size;
-    if (size > MAX_FILE_BYTES) {
-      console.error(`skip ${relative(absolute, path)}: ${size} bytes exceeds ${MAX_FILE_BYTES} limit`);
-      continue;
-    }
-    found.push({ path, root: absolute, bytes: size });
-    if (found.length >= MAX_FILES) {
-      console.error(`warning: file limit (${MAX_FILES}) reached; remaining files skipped`);
-      break;
-    }
-  }
-  const total = found.reduce((sum, f) => sum + f.bytes, 0);
-  if (total > MAX_TOTAL_BYTES) {
-    throw new Error(`scan total ${total} bytes exceeds the ${MAX_TOTAL_BYTES} byte limit`);
+  for await (const path of discoverFiles(absolute)) {
+    checkLimits(relative(absolute, path), (await stat(path)).size);
+    found.push({ path, root: absolute });
   }
   return found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
@@ -134,18 +124,20 @@ async function main() {
   }
   const inputs = collectInputs(args);
   if (!inputs.length) throw new Error("Missing input path.");
+  let count = 0;
+  let totalBytes = 0;
+  function checkLimits(path, size) {
+    if (size > MAX_FILE_BYTES) {
+      throw new Error(`"${path}" is ${size} bytes, exceeds the ${MAX_FILE_BYTES} byte file limit`);
+    }
+    count += 1;
+    totalBytes += size;
+    if (count > MAX_FILES) throw new Error(`Scan exceeds the ${MAX_FILES} file limit.`);
+    if (totalBytes > MAX_TOTAL_BYTES) throw new Error(`Scan exceeds the ${MAX_TOTAL_BYTES} byte total limit.`);
+  }
   const paths = [];
-  for (const input of inputs) paths.push(...await findFiles(input));
+  for (const input of inputs) paths.push(...await findFiles(input, checkLimits));
   if (!paths.length) throw new Error("No Markdown, JSON, or YAML files found.");
-  // Global limits across all inputs (each findFiles() enforces per-directory
-  // limits; the merged set is checked once more here).
-  const totalBytes = paths.reduce((sum, f) => sum + f.bytes, 0);
-  if (paths.length > MAX_FILES) {
-    throw new Error(`scan file count ${paths.length} exceeds the ${MAX_FILES} file limit`);
-  }
-  if (totalBytes > MAX_TOTAL_BYTES) {
-    throw new Error(`scan total ${totalBytes} bytes exceeds the ${MAX_TOTAL_BYTES} byte limit`);
-  }
   // Names relative to the common root of all inputs: single-file scans keep
   // the bare basename, single-directory scans keep in-tree paths, and
   // multi-root scans stay collision-free even with same-named files.

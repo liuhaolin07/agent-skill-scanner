@@ -25,7 +25,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 RULES_JSON = Path(__file__).resolve().parent.parent / "rules" / "scanner-rules.json"
 MAX_FILE_BYTES = 2_000_000
@@ -484,40 +484,25 @@ MAX_TOTAL_BYTES = 50_000_000  # per scan
 MAX_FILES = 1_000  # per scan
 
 
-def _find_files(input_path: Path) -> list[tuple[Path, int]]:
-    """Return [(path, byte_size), ...] sorted case-sensitively (Node-aligned).
+def _discover_files(directory: Path) -> Iterator[tuple[Path, int]]:
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False) and entry.name not in SKIP_DIRS:
+                yield from _discover_files(Path(entry.path))
+            elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(ALLOWED_SUFFIXES):
+                yield Path(entry.path), entry.stat(follow_symlinks=False).st_size
 
-    Skips vendored/VCS/build directories, enforces a per-file byte limit
-    before reading, and hard-caps total files / total bytes per scan.
-    """
+
+def _find_files(input_path: Path, check_limits: Callable[[Path, int], None]) -> list[tuple[Path, Path]]:
     if input_path.is_file():
-        size = input_path.stat().st_size
-        if size > MAX_FILE_BYTES:
-            raise ValueError(
-                f'"{input_path}" is {size} bytes, exceeds the {MAX_FILE_BYTES} byte limit'
-            )
-        return [(input_path, size)]
-
-    found: list[tuple[Path, int]] = []
-    for p in input_path.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in ALLOWED_SUFFIXES:
-            continue
-        rel_parts = p.relative_to(input_path).parts
-        if any(part in SKIP_DIRS for part in rel_parts[:-1]):
-            continue
-        size = p.stat().st_size
-        if size > MAX_FILE_BYTES:
-            print(f"skip {p.relative_to(input_path)}: {size} bytes exceeds {MAX_FILE_BYTES} limit", file=sys.stderr)
-            continue
-        found.append((p, size))
-        if len(found) >= MAX_FILES:
-            print(f"warning: file limit ({MAX_FILES}) reached; remaining files skipped", file=sys.stderr)
-            break
-    total = sum(s for _, s in found)
-    if total > MAX_TOTAL_BYTES:
-        raise ValueError(f"scan total {total} bytes exceeds the {MAX_TOTAL_BYTES} byte limit")
-    # Sort case-sensitively on the raw string to match the Node engine's
-    # Array.prototype.sort() (Windows Path.__lt__ is normcase-insensitive).
+        check_limits(input_path, input_path.stat().st_size)
+        return [(input_path, input_path.parent)]
+    if not input_path.is_dir():
+        raise ValueError(f'"{input_path}" must be a file or directory.')
+    found = []
+    for path, size in _discover_files(input_path):
+        check_limits(path.relative_to(input_path), size)
+        found.append((path, input_path))
     return sorted(found, key=lambda item: str(item[0]))
 
 
@@ -565,48 +550,41 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Missing input path.", file=sys.stderr)
         return 64
 
-    paths: list[tuple[Path, int, Path]] = []
+    count = 0
+    total_bytes = 0
+
+    def check_limits(path: Path, size: int) -> None:
+        nonlocal count, total_bytes
+        if size > MAX_FILE_BYTES:
+            raise ValueError(f'"{path}" is {size} bytes, exceeds the {MAX_FILE_BYTES} byte file limit')
+        count += 1
+        total_bytes += size
+        if count > MAX_FILES:
+            raise ValueError(f"Scan exceeds the {MAX_FILES} file limit.")
+        if total_bytes > MAX_TOTAL_BYTES:
+            raise ValueError(f"Scan exceeds the {MAX_TOTAL_BYTES} byte total limit.")
+
+    paths: list[tuple[Path, Path]] = []
     for raw_input in inputs:
         input_path = Path(raw_input)
         if not input_path.exists():
             print(f"Error: '{input_path}' does not exist", file=sys.stderr)
             return 64
         try:
-            if input_path.is_file():
-                # Single file: report its own name (relative to its parent),
-                # mirroring the Node engine's dirname(root).
-                size = input_path.stat().st_size
-                if size > MAX_FILE_BYTES:
-                    raise ValueError(
-                        f'"{input_path}" is {size} bytes, exceeds the {MAX_FILE_BYTES} byte limit'
-                    )
-                paths.append((input_path, size, input_path.parent))
-            else:
-                root = input_path
-                paths.extend((p, size, root) for p, size in _find_files(root))
-        except ValueError as exc:
+            paths.extend(_find_files(input_path, check_limits))
+        except (OSError, ValueError) as exc:
             print(f"Scan failed: {exc}", file=sys.stderr)
             return 64
     if not paths:
         print("No Markdown, JSON, or YAML files found.", file=sys.stderr)
         return 64
 
-    # Global limits across all inputs (each _find_files() enforces
-    # per-directory limits; the merged set is checked once more here).
-    total_bytes = sum(size for _, size, _ in paths)
-    if len(paths) > MAX_FILES:
-        print(f"Scan failed: file count {len(paths)} exceeds the {MAX_FILES} file limit", file=sys.stderr)
-        return 64
-    if total_bytes > MAX_TOTAL_BYTES:
-        print(f"Scan failed: total {total_bytes} bytes exceeds the {MAX_TOTAL_BYTES} byte limit", file=sys.stderr)
-        return 64
-
     # Names relative to the common root of all inputs: single-file scans keep
     # the bare basename, single-directory scans keep in-tree paths, and
     # multi-root scans stay collision-free even with same-named files.
-    common_root = _common_root([r for _, _, r in paths])
+    common_root = _common_root([root for _, root in paths])
     files = []
-    for path, _, _ in paths:
+    for path, _ in paths:
         try:
             name = str(path.relative_to(common_root))
         except ValueError:
@@ -620,7 +598,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"Scan failed: {exc}", file=sys.stderr)
             return 64
 
-    result = scan_files(files, disabled_rules=_extract_disabled(args))
+    try:
+        result = scan_files(files, disabled_rules=_extract_disabled(args))
+    except ValueError as exc:
+        print(f"Scan failed: {exc}", file=sys.stderr)
+        return 64
 
     # Machine-readable output must be locale-independent: force UTF-8 + LF on
     # the stream and emit \uXXXX-escaped JSON (like the Node engine), so

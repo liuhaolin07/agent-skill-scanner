@@ -78,6 +78,9 @@ collide — `skill-a/SKILL.md` and `skill-b/SKILL.md` stay distinguishable:
 npm run scan -- ./skill-a ./skill-b --json
 ```
 
+The CLI allows up to 1,000 files and 50 MB across all inputs, with a 2 MB limit per file.
+Exceeding any limit exits with code `64` before a risk report is generated.
+
 ## SARIF support
 
 `--sarif` emits [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), compatible with GitHub Code Scanning and other SARIF consumers — e.g. upload with `actions/upload-sarif`.

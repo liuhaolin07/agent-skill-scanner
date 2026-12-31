@@ -71,6 +71,8 @@ npm run scan -- ./my-skill --json
 npm run scan -- ./skill-a ./skill-b --json   # 报告中显示 skill-a/SKILL.md 与 skill-b/SKILL.md
 ```
 
+CLI 对所有输入合计最多扫描 1000 个文件、50 MB，每个文件最多 2 MB。超过任一上限时退出码为 `64`，不会生成不完整的风险报告。
+
 命令行退出码可直接用于 CI：
 
 | 退出码 | 风险等级 |
